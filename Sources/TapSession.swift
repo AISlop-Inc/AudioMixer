@@ -7,6 +7,7 @@ final class TapSession {
     private var tapUID = ""
     private var aggregate: AudioObjectID = 0
     private var io: AudioDeviceIOProcID?
+    private var playbackActive = false
     private let gain = Atomic<UInt32>(Float(0.5).bitPattern)
     let sawPermissionAudio = Atomic<Bool>(false)
     private var inputChannelsToSkip = 0
@@ -77,8 +78,8 @@ final class TapSession {
             description.muteBehavior = .muted
             try check(AudioHardwareCreateProcessTap(description, &tap), localized("Create Process Tap"))
             tapUID = description.uuid.uuidString
-            try restartOutput(output)
             self.processes = processes
+            try restartOutput(output)
         } catch {
             stop()
             throw error
@@ -91,6 +92,7 @@ final class TapSession {
             AudioDeviceDestroyIOProcID(aggregate, io)
         }
         io = nil
+        playbackActive = false
         if aggregate != 0 {
             AudioHardwareDestroyAggregateDevice(aggregate)
             aggregate = 0
@@ -166,11 +168,27 @@ final class TapSession {
                         return noErr
                     }, Unmanaged.passUnretained(self).toOpaque(), &io), localized("Create audio callback"))
             try disablePhysicalInputs()
-            try check(AudioDeviceStart(aggregate, io), localized("Start audio"))
+            try updatePlaybackActivity()
         } catch {
             pausePlayback()
             throw error
         }
+    }
+
+    func updatePlaybackActivity() throws {
+        guard aggregate != 0, let io else { return }
+        let active = processes.contains {
+            (try? value($0, kAudioProcessPropertyIsRunningOutput, UInt32(0))) == 1
+        }
+        guard active != playbackActive else { return }
+        if active {
+            previousGain = 0
+            try check(AudioDeviceStart(aggregate, io), localized("Start audio"))
+        } else {
+            try check(AudioDeviceStop(aggregate, io), localized("Stop audio"))
+        }
+        // Keep the muted tap alive so playback cannot briefly escape the saved volume or mute.
+        playbackActive = active
     }
 
     private func disablePhysicalInputs() throws {
@@ -262,6 +280,56 @@ final class TapSession {
     }
 
     deinit { stop() }
+
+    // Live regression check uses a separate, silent source so its output cannot include this IOProc.
+    static func checkPlaybackActivity(source: String) throws {
+        let child = Process()
+        let commands = Pipe()
+        let ready = Pipe()
+        child.executableURL = URL(fileURLWithPath: source)
+        child.standardInput = commands
+        child.standardOutput = ready
+        try child.run()
+        defer {
+            commands.fileHandleForWriting.closeFile()
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+        }
+        precondition(String(data: ready.fileHandleForReading.availableData, encoding: .utf8)?.contains("READY") == true)
+        let process = try objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
+            .first { (try? value($0, kAudioProcessPropertyPID, pid_t(0))) == child.processIdentifier }!
+        let output = try value(
+            AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))
+        let session = TapSession()
+        session.setGain(0)
+        defer {
+            session.stop()
+            if let rate = session.originalOutputRate { try? setSampleRate(output, rate) }
+        }
+        try session.start(processes: [process], output: output)
+        precondition(!session.playbackActive, "Idle source must not start output IO")
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            do { try session.updatePlaybackActivity() } catch {
+                fputs("Playback check update failed: \(error.localizedDescription)\n", stderr)
+            }
+        }
+        defer { timer.invalidate() }
+        for active in [true, false, true, false] {
+            commands.fileHandleForWriting.write(Data((active ? "start\n" : "stop\n").utf8))
+            let deadline = Date().addingTimeInterval(3)
+            while session.playbackActive != active && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            if session.playbackActive != active {
+                let running = try? value(process, kAudioProcessPropertyIsRunningOutput, UInt32(0))
+                throw AudioFailure(
+                    message:
+                        "Playback check: expected \(active), IO active \(session.playbackActive), source running \(String(describing: running)), child alive \(child.isRunning)"
+                )
+            }
+        }
+        print("PASS: idle output suspension, 250ms playback monitoring, two start/stop cycles, silent gain")
+    }
 
     static func selfCheck() {
         precondition(

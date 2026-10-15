@@ -5,16 +5,18 @@ import CoreAudio
 @MainActor
 final class MixerModel: ObservableObject {
     @Published private(set) var apps: [AudioApp] = []
-    @Published private(set) var levels = VolumeSettings()
+    @Published private(set) var levels: VolumeSettings
     @Published private(set) var managesApps = true
     @Published private(set) var status = localized("Play audio in an app to start adjusting its volume.")
     @Published var batchSelection: Set<String> = []
     @Published var batchLowerOnly = false
     @Published var batchVolumePercent = 20
-    @Published var compactDisplay = UserDefaults.standard.bool(forKey: "compactDisplay") {
-        didSet { UserDefaults.standard.set(compactDisplay, forKey: "compactDisplay") }
+    @Published var compactDisplay: Bool {
+        didSet { defaults.set(compactDisplay, forKey: "compactDisplay") }
     }
 
+    let isPreview: Bool
+    private let defaults: UserDefaults
     private var output: AudioObjectID = 0
     private var sessions: [String: TapSession] = [:]
     private var originalRates: [AudioObjectID: (before: Double, applied: Double)] = [:]
@@ -26,7 +28,12 @@ final class MixerModel: ObservableObject {
     var hasSessions: Bool { !sessions.isEmpty }
     var batchApps: [AudioApp] { apps.filter { batchSelection.contains($0.appKey) } }
 
-    init() {
+    init(defaults: UserDefaults = .standard, isPreview: Bool = false) {
+        self.defaults = defaults
+        self.isPreview = isPreview
+        levels = VolumeSettings(defaults: defaults)
+        compactDisplay = defaults.bool(forKey: "compactDisplay")
+        guard !isPreview else { return }
         requestPermission()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -36,17 +43,23 @@ final class MixerModel: ObservableObject {
     }
 
     private func poll() {
+        guard managesApps else { return }
         if permissionProbe?.sawPermissionAudio.load(ordering: .relaxed) == true {
             captureReady = true
             permissionProbe?.stop()
             permissionProbe = nil
             refresh()
         }
+        // ponytail: resumes may wait 250ms; use notifications when they reliably fire on supported macOS.
+        for session in sessions.values {
+            do { try session.updatePlaybackActivity() } catch { status = error.localizedDescription }
+        }
         ticks += 1
         if ticks % 8 == 0 { refresh() }
     }
 
     private func requestPermission() {
+        guard !isPreview else { return }
         let probe = TapSession()
         do {
             try probe.requestPermission()
@@ -63,6 +76,7 @@ final class MixerModel: ObservableObject {
     }
 
     private func refresh() {
+        guard !isPreview else { return }
         do {
             let fresh = try audioApps()
             let defaultID = try value(
@@ -84,9 +98,7 @@ final class MixerModel: ObservableObject {
             }
             if sessions.isEmpty { restoreRates() }
             for app in fresh where managesApps || sessions[app.appKey] != nil {
-                if sessions[app.appKey]?.processes != app.processes {
-                    enable(app)
-                }
+                updateSession(app)
             }
             apps = fresh
             batchSelection.formIntersection(Set(fresh.map(\.appKey)))
@@ -96,8 +108,18 @@ final class MixerModel: ObservableObject {
         } catch { status = error.localizedDescription }
     }
 
-    private func enable(_ app: AudioApp) {
-        guard captureReady, !app.processes.isEmpty else { return }
+    private func updateSession(_ app: AudioApp) {
+        guard managesApps, !isPreview else { return }
+        guard levels.needsProcessing(for: app.appKey), !app.processes.isEmpty else {
+            sessions.removeValue(forKey: app.appKey)?.stop()
+            if sessions.isEmpty { restoreRates() }
+            return
+        }
+        guard captureReady else { return }
+        if let session = sessions[app.appKey], session.processes == app.processes {
+            session.setGain(levels.gain(for: app.appKey))
+            return
+        }
         let old = sessions[app.appKey]
         old?.pausePlayback()
         let session = TapSession()
@@ -107,7 +129,7 @@ final class MixerModel: ObservableObject {
             rememberRate(session)
             old?.stop()
             sessions[app.appKey] = session
-            status = localized("Adjusting volume. Stop to restore the original audio output.")
+            status = localized("App volume adjustments are active.")
         } catch {
             rememberRate(session)
             if sessions.isEmpty { restoreRates() }
@@ -133,18 +155,13 @@ final class MixerModel: ObservableObject {
         originalRates.removeAll()
     }
 
-    private func updateGain(_ app: AudioApp) {
-        if sessions[app.appKey] == nil { enable(app) }
-        sessions[app.appKey]?.setGain(levels.gain(for: app.appKey))
-    }
-
     func setVolume(_ app: AudioApp, _ volume: Double) {
-        if levels.setVolume(volume, for: app.appKey, name: app.name) { updateGain(app) }
+        if levels.setVolume(volume, for: app.appKey, name: app.name) { updateSession(app) }
     }
 
     func setMuted(_ app: AudioApp, _ isMuted: Bool) {
         levels.setMuted(isMuted, for: app.appKey)
-        updateGain(app)
+        updateSession(app)
     }
 
     func cancelBoost() { levels.pendingBoost = nil }
@@ -157,12 +174,12 @@ final class MixerModel: ObservableObject {
             return
         }
         _ = levels.confirmBoost()
-        updateGain(app)
+        updateSession(app)
     }
 
     func setBoostLimit(_ percent: Int) {
         levels.setBoostLimit(percent)
-        for (key, session) in sessions { session.setGain(levels.gain(for: key)) }
+        for app in apps where sessions[app.appKey] != nil { updateSession(app) }
     }
 
     func applyBatchVolume() {
@@ -204,19 +221,82 @@ final class MixerModel: ObservableObject {
 
     func resumeManagement() {
         managesApps = true
+        status = localized("Automatic volume adjustment is on.")
         if !captureReady, permissionProbe == nil { requestPermission() }
         refresh()
     }
 
     func stopAll() {
         managesApps = false
+        cancelBoost()
         permissionProbe?.stop()
         permissionProbe = nil
         for session in sessions.values { session.stop() }
         sessions.removeAll()
         restoreRates()
-        status = localized("Stopped. Original audio output restored.")
+        status = localized("Adjustments paused. Original audio is playing.")
     }
 
     deinit { timer?.invalidate() }
+
+    #if DEBUG
+        static func checkPreview() {
+            let settingKeys: Set<String> = ["compactDisplay", "maximumBoostPercent", "appVolumes", "mutedApps"]
+            let savedDefaults =
+                UserDefaults.standard.dictionaryRepresentation().filter { settingKeys.contains($0.key) } as NSDictionary
+            let model = preview()
+            model.resumeManagement()
+            model.applyBatchVolume()
+            model.setBatchMuted(true)
+            model.compactDisplay = true
+            model.setBoostLimit(300)
+            model.setVolume(model.apps[0], 1.5)
+            precondition(model.levels.pendingBoost != nil)
+            let savedVolumes = model.levels.volumes
+            let savedMuted = model.levels.muted
+            model.stopAll()
+            precondition(!model.managesApps && model.levels.pendingBoost == nil)
+            precondition(model.levels.volumes == savedVolumes && model.levels.muted == savedMuted)
+            model.resumeManagement()
+            precondition(model.managesApps)
+            precondition(model.apps.count == 3 && model.compactDisplay)
+            precondition(model.timer == nil && model.permissionProbe == nil && model.sessions.isEmpty)
+            precondition(model.originalRates.isEmpty && model.output == 0)
+            let currentDefaults =
+                UserDefaults.standard.dictionaryRepresentation().filter { settingKeys.contains($0.key) } as NSDictionary
+            precondition(savedDefaults.isEqual(currentDefaults))
+            precondition(preview(compact: true).compactDisplay)
+            precondition(preview(pendingBoost: true).levels.pendingBoost != nil)
+            precondition(!preview(paused: true).managesApps)
+            print("PASS: Preview controls leave audio and standard preferences untouched")
+        }
+
+        static func preview(compact: Bool = false, pendingBoost: Bool = false, paused: Bool = false) -> MixerModel {
+            let defaults = UserDefaults(suiteName: "dev.mattyatea.AudioMixer.preview")!
+            defaults.removePersistentDomain(forName: "dev.mattyatea.AudioMixer.preview")
+            let model = MixerModel(defaults: defaults, isPreview: true)
+            model.compactDisplay = compact
+            model.apps = [
+                AudioApp(
+                    name: "Safari", processes: [],
+                    icon: NSImage(systemSymbolName: "safari", accessibilityDescription: nil), appKey: "preview.safari"),
+                AudioApp(
+                    name: "Music", processes: [],
+                    icon: NSImage(systemSymbolName: "music.note", accessibilityDescription: nil),
+                    appKey: "preview.music"),
+                AudioApp(
+                    name: "Discord", processes: [],
+                    icon: NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: nil),
+                    appKey: "preview.discord"),
+            ]
+            model.setVolume(model.apps[0], 0.4)
+            model.setVolume(model.apps[1], 1.25)
+            model.confirmBoost()
+            model.setMuted(model.apps[2], true)
+            model.batchSelection = [model.apps[0].appKey, model.apps[1].appKey]
+            if pendingBoost { model.setVolume(model.apps[0], 1.5) }
+            if paused { model.stopAll() }
+            return model
+        }
+    #endif
 }

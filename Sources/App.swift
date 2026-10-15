@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var terminationSignal: DispatchSourceSignal?
     private var settingsWindow: NSWindow?
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" else { return }
         signal(SIGTERM, SIG_IGN)
         let terminationSignal = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         terminationSignal.setEventHandler { NSApplication.shared.terminate(nil) }
@@ -44,9 +45,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         resizeMenuContent()
         resizeSubscription = model.objectWillChange.sink { [weak self] _ in
             RunLoop.main.perform(inModes: [.common]) {
-                MainActor.assumeIsolated { self?.resizeMenuContent() }
+                MainActor.assumeIsolated {
+                    self?.resizeMenuContent()
+                    self?.showBoostConfirmation()
+                }
             }
         }
+    }
+
+    private var showingBoostConfirmation = false
+
+    private func showBoostConfirmation() {
+        guard !showingBoostConfirmation, let model, let request = model.levels.pendingBoost else { return }
+        showingBoostConfirmation = true
+        defer { showingBoostConfirmation = false }
+        menu.cancelTracking()
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let alert = makeBoostConfirmationAlert(name: request.name, volume: request.volume)
+        let response = alert.runModal()
+        guard model.levels.pendingBoost?.appKey == request.appKey,
+            model.levels.pendingBoost?.volume == request.volume
+        else { return }
+        if response == .alertFirstButtonReturn { model.confirmBoost() } else { model.cancelBoost() }
     }
 
     private func resizeMenuContent() {
@@ -76,14 +96,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) { model?.stopAll() }
 }
 
-@main
-struct AudioMixerApp {
-    @MainActor static func main() {
+public struct AudioMixerApp {
+    @MainActor public static func main() {
+        if CommandLine.arguments.contains("--self-test-login-item") {
+            do { try LaunchAtLogin.selfCheck() } catch {
+                fputs("Login item check failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+            return
+        }
+        if let index = CommandLine.arguments.firstIndex(of: "--self-test-playback"),
+            CommandLine.arguments.indices.contains(index + 1)
+        {
+            do { try TapSession.checkPlaybackActivity(source: CommandLine.arguments[index + 1]) } catch {
+                fputs("Playback check failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+            return
+        }
         if CommandLine.arguments.contains("--self-test") {
             TapSession.selfCheck()
             NativeVolumeSlider.selfCheck()
             checkVolumeSettings()
             checkLocalization()
+            #if DEBUG
+                MixerModel.checkPreview()
+                checkMixerLayout()
+            #endif
             return
         }
         if CommandLine.arguments.contains("--list") {

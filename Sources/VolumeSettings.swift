@@ -30,6 +30,8 @@ struct VolumeSettings {
 
     func gain(for key: String) -> Float { muted.contains(key) ? 0 : Float(volume(for: key)) }
 
+    func needsProcessing(for key: String) -> Bool { gain(for: key) != 1 }
+
     // Returns false while Boost is awaiting approval or the input is invalid.
     mutating func setVolume(_ value: Double, for key: String, name: String) -> Bool {
         guard value.isFinite else { return false }
@@ -87,14 +89,23 @@ func checkVolumeSettings() {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     var levels = VolumeSettings(defaults: defaults)
+    precondition(!levels.needsProcessing(for: "app"), "Unchanged audio must bypass the mixer")
     precondition(!levels.setVolume(1.8, for: "app", name: "App"))
+    precondition(!levels.needsProcessing(for: "app"), "Unapproved Boost must not start processing")
     precondition(levels.volume(for: "app") == 1 && levels.displayedVolume(for: "app") == 1.8)
     precondition(
         defaults.dictionary(forKey: "appVolumes") == nil, "Unapproved Boost must not be saved")
     precondition(levels.confirmBoost() == "app" && levels.volume(for: "app") == 1.8)
+    precondition(levels.needsProcessing(for: "app"), "Approved Boost must be processed")
+    precondition(levels.setVolume(1, for: "unity", name: "Unity"))
+    levels.setMuted(true, for: "unity")
+    precondition(levels.needsProcessing(for: "unity"), "Mute must not bypass the tap at 100%")
+    levels.setMuted(false, for: "unity")
+    precondition(!levels.needsProcessing(for: "unity"), "Unmuting at 100% must bypass the mixer")
     levels.setMuted(true, for: "app")
     precondition(levels.gain(for: "app") == 0)
     precondition(levels.setVolume(0.5, for: "app", name: "App"))
+    precondition(levels.needsProcessing(for: "app"), "Reduced audio must be processed")
     precondition(levels.gain(for: "app") == 0, "Volume changes must preserve mute")
     precondition(
         !levels.setVolume(1.6, for: "app", name: "App"),

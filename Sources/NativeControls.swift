@@ -1,59 +1,32 @@
 import SwiftUI
 
+@MainActor func makeBoostConfirmationAlert(name: String, volume: Double) -> NSAlert {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = localized("Allow volume above 100%?")
+    alert.informativeText = localized(
+        "%@ will play at %ld%%. Above 100%%, audio may distort or be uncomfortably loud.",
+        name, Int(volume * 100))
+    alert.addButton(withTitle: localized("Increase to %ld%%", Int(volume * 100)))
+    alert.addButton(withTitle: localized("Cancel"))
+    return alert
+}
+
 final class AccentSliderCell: NSSliderCell {
     var fullScaleFraction: CGFloat {
         CGFloat(min(1, max(0, (1 - minValue) / max(0.001, maxValue - minValue))))
     }
 
     override func drawBar(inside rect: NSRect, flipped: Bool) {
+        super.drawBar(inside: rect, flipped: flipped)
         let track = NSRect(x: rect.minX, y: rect.midY - 2, width: rect.width, height: 4)
-        NSColor.tertiaryLabelColor.setFill()
-        NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
-        let fraction = CGFloat(
-            min(1, max(0, (doubleValue - minValue) / max(0.001, maxValue - minValue))))
-        if fraction > 0 {
-            NSColor.controlAccentColor.setFill()
-            NSBezierPath(
-                roundedRect: NSRect(
-                    x: track.minX, y: track.minY, width: track.width * fraction, height: track.height),
-                xRadius: 2, yRadius: 2
-            )
-            .fill()
-        }
-        NSColor.secondaryLabelColor.setFill()
+        (isEnabled ? NSColor.secondaryLabelColor : NSColor.disabledControlTextColor).setFill()
         NSBezierPath(
             rect: NSRect(
                 x: track.minX + track.width * fullScaleFraction - 0.5, y: track.midY - 4, width: 1,
                 height: 8)
         )
         .fill()
-    }
-}
-
-struct NativeActionButton: NSViewRepresentable {
-    let title: String
-    let action: () -> Void
-    final class Coordinator: NSObject {
-        var action: () -> Void
-        init(_ action: @escaping () -> Void) { self.action = action }
-
-        @objc func performAction(_ sender: NSButton) { action() }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(action) }
-
-    func makeNSView(context: Context) -> NSButton {
-        let button = NSButton(
-            title: title, target: context.coordinator, action: #selector(Coordinator.performAction(_:)))
-        button.bezelStyle = .rounded
-        button.controlSize = .small
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        return button
-    }
-
-    func updateNSView(_ button: NSButton, context: Context) {
-        button.title = title
-        context.coordinator.action = action
     }
 }
 
@@ -104,6 +77,7 @@ struct NativeVolumeSlider: NSViewRepresentable {
     }
 
     func updateNSView(_ slider: TrackingVolumeSlider, context: Context) {
+        slider.isEnabled = context.environment.isEnabled
         context.coordinator.volume = $volume
         slider.maxValue = maximum
         if !slider.isTrackingVolume {
