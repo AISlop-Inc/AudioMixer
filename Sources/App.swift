@@ -41,6 +41,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.target = self
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         menu.addItem(settings)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(
+            title: localized("Quit AudioMixer"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApplication.shared
+        menu.addItem(quit)
         item.menu = menu
         resizeMenuContent()
         resizeSubscription = model.objectWillChange.sink { [weak self] _ in
@@ -81,7 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let model else { return }
         menu.cancelTracking()
         if settingsWindow == nil {
-            let controller = NSHostingController(rootView: MixerSettings(model: model))
+            let controller = MixerSettingsController(model: model)
             let window = NSWindow(contentViewController: controller)
             window.title = localized("AudioMixer Settings")
             window.styleMask = [.titled, .closable, .miniaturizable]

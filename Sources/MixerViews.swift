@@ -162,12 +162,10 @@ private struct AdjustmentToggle: View {
     }
 }
 
-struct MixerSettings: View {
+private struct BatchSettings: View {
     @ObservedObject var model: MixerModel
-    @StateObject private var launchAtLogin = LaunchAtLogin()
-    @State private var loginItemError: String?
 
-    private var batchControls: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(localized("Adjust several apps"))
                 .font(.headline)
@@ -286,9 +284,17 @@ struct MixerSettings: View {
             }
             .disabled(model.batchApps.isEmpty)
         }
+        .disabled(!model.managesApps)
     }
 
-    private var generalSettings: some View {
+}
+
+private struct GeneralSettings: View {
+    @ObservedObject var model: MixerModel
+    @StateObject private var launchAtLogin = LaunchAtLogin()
+    @State private var loginItemError: String?
+
+    var body: some View {
         Form {
             Section(localized("Startup")) {
                 Toggle(
@@ -325,54 +331,64 @@ struct MixerSettings: View {
                 }
                 .pickerStyle(.segmented)
             }
-            Section {
-                Button(localized("Quit AudioMixer")) { NSApplication.shared.terminate(nil) }
-                    .disabled(model.isPreview)
-            }
         }
         .formStyle(.grouped)
+        .onAppear { launchAtLogin.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            launchAtLogin.refresh()
+        }
     }
 
-    private var audioSettings: some View {
+}
+
+private struct AudioSettings: View {
+    @ObservedObject var model: MixerModel
+
+    var body: some View {
         Form {
-            Section(localized("Audio adjustments")) {
-                Text(localized("Audio plays through your Mac’s selected output device."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            Section {
                 AdjustmentToggle(model: model)
-                Text(localized("Turn off to play original audio. Your volume and mute settings are kept."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Section(localized("Boost")) {
-                HStack {
-                    Text(localized("Boost limit"))
-                    Spacer()
-                    TextField(
-                        localized("Limit"),
-                        value: Binding(
-                            get: { model.levels.maximumBoostPercent },
-                            set: { model.setBoostLimit($0) }),
-                        format: .number
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 64)
-                    .accessibilityLabel(localized("Boost limit percentage"))
-                    Text("%")
-                    Stepper(
-                        localized("Boost limit"),
-                        value: Binding(
-                            get: { model.levels.maximumBoostPercent },
-                            set: { model.setBoostLimit($0) }),
-                        in: 100...1000, step: 25
-                    )
-                    .labelsHidden()
+            } header: {
+                Text(localized("Playback"))
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(localized("Turn off to play original audio. Your volume and mute settings are kept."))
+                    Text(localized("Audio plays through your Mac’s selected output device."))
                 }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Section {
+                LabeledContent(localized("Boost limit")) {
+                    HStack(spacing: 6) {
+                        TextField(
+                            "",
+                            value: Binding(
+                                get: { model.levels.maximumBoostPercent },
+                                set: { model.setBoostLimit($0) }),
+                            format: .number
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 64)
+                        .accessibilityLabel(localized("Boost limit percentage"))
+                        Text("%")
+                        Stepper(
+                            localized("Boost limit"),
+                            value: Binding(
+                                get: { model.levels.maximumBoostPercent },
+                                set: { model.setBoostLimit($0) }),
+                            in: 100...1000, step: 25
+                        )
+                        .labelsHidden()
+                    }
+                    .fixedSize()
+                }
+            } header: {
+                Text(localized("Boost"))
+            } footer: {
                 Text(localized("Set a limit from 100% to 1000%. Lowering it also reduces volumes above the new limit."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Section(localized("Permissions")) {
                 Button(localized("Audio capture permission…")) { model.openPermissionSettings() }
@@ -387,28 +403,53 @@ struct MixerSettings: View {
         .formStyle(.grouped)
     }
 
-    var body: some View {
-        TabView {
-            generalSettings
-                .tabItem { Label(localized("General"), systemImage: "gearshape") }
-            audioSettings
-                .tabItem { Label(localized("Audio"), systemImage: "speaker.wave.2") }
-            ScrollView {
-                batchControls
-                    .disabled(!model.managesApps)
-                    .padding(20)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .tabItem { Label(localized("Batch adjustments"), systemImage: "slider.horizontal.3") }
-        }
-        .tabViewStyle(.grouped)
-        .frame(width: 480, height: 560)
-        .onAppear { launchAtLogin.refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            launchAtLogin.refresh()
-        }
+}
+
+@MainActor
+final class MixerSettingsController: NSTabViewController {
+    init(model: MixerModel) {
+        super.init(nibName: nil, bundle: nil)
+        tabStyle = .toolbar
+        transitionOptions = []
+        let general = NSTabViewItem(viewController: NSHostingController(rootView: GeneralSettings(model: model)))
+        general.label = localized("General")
+        general.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: general.label)
+        addTabViewItem(general)
+        let audio = NSTabViewItem(viewController: NSHostingController(rootView: AudioSettings(model: model)))
+        audio.label = localized("Audio")
+        audio.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: audio.label)
+        addTabViewItem(audio)
+        let batch = NSTabViewItem(
+            viewController: NSHostingController(
+                rootView:
+                    ScrollView {
+                        BatchSettings(model: model)
+                            .padding(20)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }))
+        batch.label = localized("Batch adjustments")
+        batch.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: batch.label)
+        addTabViewItem(batch)
+        preferredContentSize = NSSize(width: 500, height: 460)
     }
 
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        view.window?.toolbarStyle = .preference
+        view.window?.toolbar?.displayMode = .iconAndLabel
+    }
+}
+
+struct MixerSettings: NSViewControllerRepresentable {
+    let model: MixerModel
+
+    func makeNSViewController(context: Context) -> MixerSettingsController {
+        MixerSettingsController(model: model)
+    }
+
+    func updateNSViewController(_ controller: MixerSettingsController, context: Context) {}
 }
 
 #if DEBUG
