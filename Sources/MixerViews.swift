@@ -46,7 +46,7 @@ struct MixerPanel: View {
             label: localized("Volume for %@. Boost is to the right of the 100%% mark.", app.name)
         )
         .frame(height: 22)
-        .help(localized("%@ — %ld%% — Boost above 100%%", app.name, Int(model.levels.volume(for: app.appKey) * 100)))
+        .help(localized("%@ — %ld%% — Boost above 100%%", app.name, percent(model.levels.volume(for: app.appKey))))
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -86,7 +86,7 @@ struct MixerPanel: View {
                                             .truncationMode(.middle)
                                         Spacer(minLength: 2)
                                         Text(
-                                            "\(Int(volume * 100))%\(volume > 1 ? " Boost" : "")"
+                                            "\(percent(volume))%\(volume > 1 ? " Boost" : "")"
                                         )
                                         .foregroundStyle(
                                             volume > 1 ? Color.accentColor : Color.secondary
@@ -133,13 +133,13 @@ struct MixerPanel: View {
                 set: { if !$0 { model.cancelBoost() } }),
             presenting: model.levels.pendingBoost
         ) { request in
-            Button(localized("Increase to %ld%%", Int(request.volume * 100))) { model.confirmBoost() }
+            Button(localized("Increase to %ld%%", percent(request.volume))) { model.confirmBoost() }
             Button(localized("Cancel"), role: .cancel) { model.cancelBoost() }
         } message: { request in
             Text(
                 localized(
                     "%@ will play at %ld%%. Above 100%%, audio may distort or be uncomfortably loud.", request.name,
-                    Int(request.volume * 100)))
+                    percent(request.volume)))
         }
 
     }
@@ -209,7 +209,7 @@ struct MixerSettings: View {
                                     Text(app.name)
                                         .lineLimit(1)
                                     Spacer()
-                                    Text("\(Int(model.levels.volume(for: app.appKey) * 100))%")
+                                    Text("\(percent(model.levels.volume(for: app.appKey)))%")
                                         .monospacedDigit()
                                     Image(
                                         systemName: model.levels.muted.contains(app.appKey)
