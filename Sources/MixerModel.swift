@@ -17,13 +17,20 @@ final class MixerModel: ObservableObject {
 
     let isPreview: Bool
     private let defaults: UserDefaults
-    private var output: AudioObjectID = 0
+    private var defaultOutput: AudioObjectID = 0
+    private var effectsOutput: AudioObjectID = 0
+    private var availableOutputs: Set<AudioObjectID> = []
+    private var reconfiguredOutputs: Set<AudioObjectID> = []
     private var sessions: [String: TapSession] = [:]
-    private var originalRates: [AudioObjectID: (before: Double, applied: Double)] = [:]
     private var permissionProbe: TapSession?
     private var captureReady = false
     private var timer: Timer?
     private var ticks = 0
+    private var hardwareListeners: [PropertyListener] = []
+    private var outputListeners: [AudioObjectID: PropertyListener] = [:]
+    private var refreshScheduled = false
+    private var needsRetry = false
+    private var failures: [String: (output: AudioObjectID, retryAt: TimeInterval, attempts: Int)] = [:]
 
     var hasSessions: Bool { !sessions.isEmpty }
     var batchApps: [AudioApp] { apps.filter { batchSelection.contains($0.appKey) } }
@@ -34,6 +41,16 @@ final class MixerModel: ObservableObject {
         levels = VolumeSettings(defaults: defaults)
         compactDisplay = defaults.bool(forKey: "compactDisplay")
         guard !isPreview else { return }
+        // Output and process changes are handled as soon as Core Audio reports them.
+        hardwareListeners = [
+            kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice,
+            kAudioHardwarePropertyDevices, kAudioHardwarePropertyProcessObjectList,
+        ]
+        .compactMap { selector in
+            PropertyListener(AudioObjectID(kAudioObjectSystemObject), selector) { [weak self] in
+                MainActor.assumeIsolated { self?.scheduleRefresh() }
+            }
+        }
         requestPermission()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -50,12 +67,26 @@ final class MixerModel: ObservableObject {
             permissionProbe = nil
             refresh()
         }
-        // ponytail: resumes may wait 250ms; use notifications when they reliably fire on supported macOS.
+        // Fallback for missed HAL notifications; sessions normally react to them immediately.
         for session in sessions.values {
             do { try session.updatePlaybackActivity() } catch { status = error.localizedDescription }
         }
         ticks += 1
-        if ticks % 8 == 0 { refresh() }
+        // Retry failed output setup every second; otherwise rescan every two seconds.
+        if ticks % (needsRetry ? 4 : 8) == 0 { refresh() }
+    }
+
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        // One refresh covers the burst of notifications a single device change produces.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshScheduled = false
+                if self.managesApps { self.refresh() }
+            }
+        }
     }
 
     private func requestPermission() {
@@ -79,80 +110,137 @@ final class MixerModel: ObservableObject {
         guard !isPreview else { return }
         do {
             let fresh = try audioApps()
-            let defaultID = try value(
-                AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice,
-                AudioObjectID(0))
-            guard try audioOutputs().contains(where: { $0.id == defaultID }) else {
-                stopAll()
-                apps = fresh
-                status = localized("Output device disconnected. Check the system output device.")
-                return
-            }
-            if output != defaultID {
-                output = defaultID
-                restartOutput()
-            }
+            let system = AudioObjectID(kAudioObjectSystemObject)
+            availableOutputs = Set(try audioOutputs().map(\.id))
+            let main = try value(system, kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))
+            let effects =
+                (try? value(system, kAudioHardwarePropertyDefaultSystemOutputDevice, AudioObjectID(0))) ?? main
+            defaultOutput = availableOutputs.contains(main) ? main : 0
+            effectsOutput = availableOutputs.contains(effects) ? effects : defaultOutput
+            observeOutputs()
+            needsRetry = false
             for key in Array(sessions.keys)
             where !fresh.contains(where: { $0.appKey == key && !$0.processes.isEmpty }) {
                 sessions.removeValue(forKey: key)?.stop()
             }
-            if sessions.isEmpty { restoreRates() }
+            // A relaunched app starts without the backoff of its previous processes.
+            failures = failures.filter { key, _ in fresh.contains { $0.appKey == key && !$0.processes.isEmpty } }
             for app in fresh where managesApps || sessions[app.appKey] != nil {
                 updateSession(app)
             }
+            reconfiguredOutputs.removeAll()
             apps = fresh
             batchSelection.formIntersection(Set(fresh.map(\.appKey)))
             if let request = levels.pendingBoost, !fresh.contains(where: { $0.appKey == request.appKey }) {
                 cancelBoost()
             }
-        } catch { status = error.localizedDescription }
+            // Keep management on without an output; sessions are rebuilt as soon as one appears.
+            let noOutput = localized("No output device is available. Adjustments resume when one is connected.")
+            if defaultOutput == 0 { needsRetry = true }
+            if defaultOutput == 0, sessions.isEmpty {
+                status = noOutput
+            } else if status == noOutput {
+                status = localized(
+                    sessions.isEmpty
+                        ? "Play audio in an app to start adjusting its volume." : "App volume adjustments are active.")
+            }
+        } catch {
+            needsRetry = true
+            status = error.localizedDescription
+        }
+    }
+
+    // A rate change, for example in Audio MIDI Setup or a Bluetooth profile switch, needs a new tap.
+    private func observeOutputs() {
+        let watched = availableOutputs.intersection(
+            sessions.values.map(\.output) + [defaultOutput, effectsOutput])
+        outputListeners = outputListeners.filter { watched.contains($0.key) }
+        for device in watched where outputListeners[device] == nil {
+            outputListeners[device] = PropertyListener(device, kAudioDevicePropertyNominalSampleRate) {
+                [weak self] in
+                MainActor.assumeIsolated {
+                    self?.reconfiguredOutputs.insert(device)
+                    self?.scheduleRefresh()
+                }
+            }
+        }
+    }
+
+    // Follow the device the app actually plays to; an idle app waits on the system output it would use.
+    private func output(for app: AudioApp) -> AudioObjectID {
+        let fallback = app.appKey == systemSoundsAppKey ? effectsOutput : defaultOutput
+        let used = Set(
+            app.processes.flatMap {
+                (try? objects($0, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput)) ?? []
+            }
+        )
+        .intersection(availableOutputs)
+        // ponytail: one output per app; tap every device if an app plays to several at once.
+        return used.isEmpty || used.contains(fallback) ? fallback : used.min()!
     }
 
     private func updateSession(_ app: AudioApp) {
         guard managesApps, !isPreview else { return }
-        guard levels.needsProcessing(for: app.appKey), !app.processes.isEmpty else {
+        let target = output(for: app)
+        guard levels.needsProcessing(for: app.appKey), !app.processes.isEmpty, target != 0 else {
             sessions.removeValue(forKey: app.appKey)?.stop()
-            if sessions.isEmpty { restoreRates() }
+            failures[app.appKey] = nil
             return
         }
         guard captureReady else { return }
-        if let session = sessions[app.appKey], session.processes == app.processes {
-            session.setGain(levels.gain(for: app.appKey))
+        let old = sessions[app.appKey]
+        // Comparing the rate also catches a rate change whose notification was missed.
+        if let old, old.hasOutput, old.output == target, old.processes == app.processes,
+            !reconfiguredOutputs.contains(target),
+            let rate = try? value(target, kAudioDevicePropertyNominalSampleRate, Float64(0)),
+            abs(rate - old.sampleRate) < 1
+        {
+            old.setGain(levels.gain(for: app.appKey))
             return
         }
-        let old = sessions[app.appKey]
-        old?.pausePlayback()
+        old?.setGain(levels.gain(for: app.appKey))
+        // Creating aggregates also posts device-list notifications, so failed outputs are retried with backoff.
+        let now = ProcessInfo.processInfo.systemUptime
+        if let failure = failures[app.appKey], failure.output == target, now < failure.retryAt {
+            needsRetry = true
+            return
+        }
+        // On the same output, pause the old path so both never play at once; its muted tap stays until
+        // the new one exists. On a new output, the old path keeps playing until the new one is ready.
+        if old?.output == target { old?.pausePlayback() }
         let session = TapSession()
         session.setGain(levels.gain(for: app.appKey))
+        // Sound effects often come in bursts; keeping IO longer stops the next one from losing its start.
+        if app.appKey == systemSoundsAppKey { session.idleDelay = 10 }
+        session.onRouteChange = { [weak self] in
+            MainActor.assumeIsolated { self?.scheduleRefresh() }
+        }
         do {
-            try session.start(processes: app.processes, output: output)
-            rememberRate(session)
+            try session.start(processes: app.processes, output: target)
             old?.stop()
             sessions[app.appKey] = session
+            failures[app.appKey] = nil
+            observeOutputs()
             status = localized("App volume adjustments are active.")
         } catch {
-            rememberRate(session)
-            if sessions.isEmpty { restoreRates() }
-            status = error.localizedDescription
+            needsRetry = true
+            let attempts = failures[app.appKey].flatMap { $0.output == target ? $0.attempts : nil } ?? 0
+            // Count the delay from the failure, because a slow HAL call can outlast the delay itself.
+            let delay = min(30, Double(1 << min(attempts, 5)))
+            failures[app.appKey] = (target, ProcessInfo.processInfo.systemUptime + delay, attempts + 1)
+            // Stay muted through short setup failures, such as a Bluetooth device that is still connecting.
+            // After three failures, play the original audio rather than silencing the app indefinitely.
+            // A tap on another output no longer reaches the app, so it is released right away.
+            if session.isMuting, attempts < 3 {
+                old?.stop()
+                sessions[app.appKey] = session
+            } else if old?.output != target || attempts >= 3 {
+                old?.stop()
+                sessions.removeValue(forKey: app.appKey)
+            }
+            status = localized("Could not start adjusting this output. Retrying. %@", error.localizedDescription)
             fputs("AudioMixer start failed: \(error.localizedDescription)\n", stderr)
         }
-    }
-
-    private func rememberRate(_ session: TapSession) {
-        if let before = session.originalOutputRate, originalRates[output] == nil {
-            originalRates[output] = (before, session.outputSampleRate)
-        }
-    }
-
-    private func restoreRates() {
-        for (device, rates) in originalRates {
-            do {
-                // Preserve a rate the user changed independently while the mixer was running.
-                let current = try value(device, kAudioDevicePropertyNominalSampleRate, Float64(0))
-                if abs(current - rates.applied) < 1 { try setSampleRate(device, rates.before) }
-            } catch { fputs("AudioMixer rate restore failed: \(error.localizedDescription)\n", stderr) }
-        }
-        originalRates.removeAll()
     }
 
     func setVolume(_ app: AudioApp, _ volume: Double) {
@@ -204,21 +292,6 @@ final class MixerModel: ObservableObject {
             isMuted ? "Muted selection (%ld selected)." : "Unmuted selection (%ld selected).", selected.count)
     }
 
-    private func restartOutput() {
-        for session in sessions.values { session.pausePlayback() }
-        restoreRates()
-        for session in sessions.values {
-            do {
-                try session.restartOutput(output)
-                rememberRate(session)
-            } catch {
-                rememberRate(session)
-                status = localized("Output switching failed; audio is muted. %@", error.localizedDescription)
-                fputs("AudioMixer output restart failed: \(error.localizedDescription)\n", stderr)
-            }
-        }
-    }
-
     func resumeManagement() {
         managesApps = true
         status = localized("Automatic volume adjustment is on.")
@@ -233,7 +306,7 @@ final class MixerModel: ObservableObject {
         permissionProbe = nil
         for session in sessions.values { session.stop() }
         sessions.removeAll()
-        restoreRates()
+        failures.removeAll()
         status = localized("Adjustments paused. Original audio is playing.")
     }
 
@@ -261,7 +334,7 @@ final class MixerModel: ObservableObject {
             precondition(model.managesApps)
             precondition(model.apps.count == 3 && model.compactDisplay)
             precondition(model.timer == nil && model.permissionProbe == nil && model.sessions.isEmpty)
-            precondition(model.originalRates.isEmpty && model.output == 0)
+            precondition(model.hardwareListeners.isEmpty && model.defaultOutput == 0)
             let currentDefaults =
                 UserDefaults.standard.dictionaryRepresentation().filter { settingKeys.contains($0.key) } as NSDictionary
             precondition(savedDefaults.isEqual(currentDefaults))
