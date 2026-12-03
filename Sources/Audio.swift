@@ -54,42 +54,27 @@ func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) th
     try value(object, selector, "" as CFString) as String
 }
 
-func supportsSampleRate(_ device: AudioObjectID, _ rate: Double) throws -> Bool {
-    var property = address(kAudioDevicePropertyAvailableNominalSampleRates)
-    var size: UInt32 = 0
-    try check(
-        AudioObjectGetPropertyDataSize(device, &property, 0, nil, &size), localized("Read supported sample rates"))
-    guard size > 0 else { return false }
-    var ranges = [AudioValueRange](
-        repeating: AudioValueRange(), count: Int(size) / MemoryLayout<AudioValueRange>.size)
-    try ranges.withUnsafeMutableBytes { bytes in
-        try check(
-            AudioObjectGetPropertyData(device, &property, 0, nil, &size, bytes.baseAddress!),
-            localized("Read supported sample rates"))
+// Delivers Core Audio property changes on the main queue until the listener is released.
+final class PropertyListener {
+    private let object: AudioObjectID
+    private var property: AudioObjectPropertyAddress
+    private let block: AudioObjectPropertyListenerBlock
+
+    init?(
+        _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, handler: @escaping () -> Void
+    ) {
+        self.object = object
+        property = address(selector, scope)
+        block = { _, _ in handler() }
+        guard AudioObjectAddPropertyListenerBlock(object, &property, .main, block) == noErr else { return nil }
     }
-    return rateIsSupported(rate, ranges: ranges)
+
+    deinit { AudioObjectRemovePropertyListenerBlock(object, &property, .main, block) }
 }
 
-func rateIsSupported(_ rate: Double, ranges: [AudioValueRange]) -> Bool {
-    rate.isFinite && rate > 0 && ranges.contains { rate >= $0.mMinimum && rate <= $0.mMaximum }
-}
-
-func setSampleRate(_ device: AudioObjectID, _ rate: Double) throws {
-    var property = address(kAudioDevicePropertyNominalSampleRate)
-    var newRate = rate
-    try check(
-        AudioObjectSetPropertyData(
-            device, &property, 0, nil, UInt32(MemoryLayout<Double>.size), &newRate),
-        localized("Set device sample rate"))
-    // HAL device-rate changes can complete asynchronously. Bound the setup wait to 500ms.
-    for _ in 0..<25 {
-        if abs(try value(device, kAudioDevicePropertyNominalSampleRate, Float64(0)) - rate) < 1 {
-            return
-        }
-        usleep(20_000)
-    }
-    throw AudioFailure(message: localized("The output device sample-rate change did not complete."))
-}
+// macOS plays alerts and sound effects from this daemon to the sound-effects output device.
+let systemSoundsAppKey = "systemsoundserverd"
 
 struct AudioApp: Identifiable {
     var id: String { appKey }
@@ -151,11 +136,17 @@ func audioApps() throws -> [AudioApp] {
         if key == "dev.mattyatea.AudioMixerPoC" { continue }
         grouped[key] = AudioApp(name: name, processes: [], icon: icon, appKey: key)
     }
+    var systemSounds: [AudioObjectID] = []
     for id in ids {
         guard let pid = try? value(id, kAudioProcessPropertyPID, pid_t(0)), pid != getpid() else {
             continue
         }
         let bundle = (try? string(id, kAudioProcessPropertyBundleID)) ?? ""
+        // Sound effects play only briefly, so keep their row and session even while silent.
+        if bundle == systemSoundsAppKey {
+            systemSounds.append(id)
+            continue
+        }
         let (key, name, icon) = applicationIdentity(pid: pid, bundleID: bundle)
         if key == "dev.mattyatea.AudioMixerPoC" { continue }
         let previous = grouped[key]
@@ -165,9 +156,17 @@ func audioApps() throws -> [AudioApp] {
         grouped[key] = AudioApp(
             name: name, processes: (previous?.processes ?? []) + [id], icon: icon, appKey: key)
     }
-    return grouped.values.sorted {
-        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-    }
+    let sound = "/System/Library/PreferencePanes/Sound.prefPane"
+    let systemSoundsRow = AudioApp(
+        name: localized("System Sounds"), processes: systemSounds,
+        icon: FileManager.default.fileExists(atPath: sound)
+            ? NSWorkspace.shared.icon(forFile: sound)
+            : NSImage(systemSymbolName: "bell.fill", accessibilityDescription: nil),
+        appKey: systemSoundsAppKey)
+    return [systemSoundsRow]
+        + grouped.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
 }
 
 func audioOutputs() throws -> [AudioOutput] {

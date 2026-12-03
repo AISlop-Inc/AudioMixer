@@ -1,3 +1,5 @@
+import AVFoundation
+import AudioToolbox
 import CoreAudio
 import Synchronization
 
@@ -8,13 +10,25 @@ final class TapSession {
     private var aggregate: AudioObjectID = 0
     private var io: AudioDeviceIOProcID?
     private var playbackActive = false
+    private var idleSince: TimeInterval?
+    private var idleCheck: DispatchWorkItem?
+    private var listeners: [PropertyListener] = []
     private let gain = Atomic<UInt32>(Float(0.5).bitPattern)
     let sawPermissionAudio = Atomic<Bool>(false)
+    let receivedAudio = Atomic<Bool>(false)
     private var inputChannelsToSkip = 0
     private var previousGain: Float = 0.5
-    private(set) var originalOutputRate: Double?
-    private(set) var outputSampleRate: Double = 0
+    private(set) var output: AudioObjectID = 0
+    private(set) var sampleRate: Double = 0
     private(set) var processes: [AudioObjectID] = []
+    var onRouteChange: (() -> Void)?
+
+    // Output IO stays on briefly after the app goes quiet so short sounds keep their ending and a sound that
+    // follows soon after does not wait for IO to restart. Running IO keeps the Mac awake, so it is not permanent.
+    var idleDelay: TimeInterval = 1
+    // The tap is alive and mutes the processes on `output`, even if playback setup failed.
+    var isMuting: Bool { tap != 0 }
+    var hasOutput: Bool { aggregate != 0 && io != nil }
 
     func setGain(_ value: Float) { gain.store(value.bitPattern, ordering: .relaxed) }
 
@@ -67,26 +81,55 @@ final class TapSession {
         }
     }
 
+    // Taps only the audio the processes send to `output`, so the tap already has that device's format and
+    // the device's sample rate is never changed. The new tap is created before the caller releases an old one.
     func start(processes: [AudioObjectID], output: AudioObjectID) throws {
         stop()
-        originalOutputRate = nil
         guard !processes.isEmpty else { throw AudioFailure(message: localized("Select an app that is playing audio.")) }
+        let uid: String
         do {
-            let description = CATapDescription(stereoMixdownOfProcesses: processes)
+            uid = try string(output, kAudioDevicePropertyDeviceUID)
+            // ponytail: stream 0 only; tap every output stream for devices that split channels across streams.
+            let description = CATapDescription(processes: processes, deviceUID: uid, stream: 0)
             description.name = "AudioMixer PoC"
             description.isPrivate = true
             description.muteBehavior = .muted
             try check(AudioHardwareCreateProcessTap(description, &tap), localized("Create Process Tap"))
             tapUID = description.uuid.uuidString
-            self.processes = processes
-            try restartOutput(output)
         } catch {
             stop()
             throw error
         }
+        self.processes = processes
+        self.output = output
+        // HAL notifications resume playback and report route changes without waiting for the next poll.
+        // IsRunningOutput itself posts no notification (seen on macOS 27.2), but IsRunning and Devices do.
+        listeners = processes.flatMap { process in
+            [
+                PropertyListener(process, kAudioProcessPropertyIsRunning) { [weak self] in
+                    try? self?.updatePlaybackActivity()
+                },
+                PropertyListener(process, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput) {
+                    [weak self] in
+                    // Devices also changes on every start and stop; only a move to another output needs a rebuild.
+                    guard let self,
+                        let devices = try? objects(
+                            process, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput),
+                        devices.contains(where: { $0 != self.output })
+                    else { return }
+                    self.onRouteChange?()
+                },
+            ]
+            .compactMap { $0 }
+        }
+        // If playback setup fails, the muted tap stays so a retry cannot let audio escape its volume or mute.
+        try startOutput(uid: uid)
     }
 
     func pausePlayback() {
+        idleCheck?.cancel()
+        idleCheck = nil
+        idleSince = nil
         if aggregate != 0, let io {
             AudioDeviceStop(aggregate, io)
             AudioDeviceDestroyIOProcID(aggregate, io)
@@ -99,25 +142,12 @@ final class TapSession {
         }
     }
 
-    func restartOutput(_ output: AudioObjectID) throws {
-        pausePlayback()  // Keep the .muted tap alive throughout output reconfiguration.
-        originalOutputRate = nil
+    private func startOutput(uid: String) throws {
+        pausePlayback()
         do {
-            let uid = try string(output, kAudioDevicePropertyDeviceUID)
             let tapFormat = try value(tap, kAudioTapPropertyFormat, AudioStreamBasicDescription())
             try validate(tapFormat)
-            outputSampleRate = tapFormat.mSampleRate
-            let rate = try value(output, kAudioDevicePropertyNominalSampleRate, Float64(0))
-            if abs(rate - tapFormat.mSampleRate) >= 1 {
-                guard try supportsSampleRate(output, tapFormat.mSampleRate) else {
-                    throw AudioFailure(
-                        message: localized(
-                            "The output does not support the tap rate of %ld Hz. Playback was not started; no resampling is performed.",
-                            Int(tapFormat.mSampleRate)))
-                }
-                originalOutputRate = rate
-                try setSampleRate(output, tapFormat.mSampleRate)
-            }
+            sampleRate = tapFormat.mSampleRate
             // Physical subdevice input streams precede the tap in the aggregate input list.
             inputChannelsToSkip = try objects(
                 output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput
@@ -149,13 +179,10 @@ final class TapSession {
                 let format = try value(
                     stream, kAudioStreamPropertyVirtualFormat, AudioStreamBasicDescription())
                 try validate(format)
+                // Both formats come from the same device, so a mismatch means it is still reconfiguring.
                 guard abs(format.mSampleRate - tapFormat.mSampleRate) < 1 else {
-                    throw AudioFailure(
-                        message: localized(
-                            "The output sample-rate change has not taken effect. Playback was not started; no resampling is performed."
-                        ))
+                    throw AudioFailure(message: localized("The output device format is changing. Retrying."))
                 }
-
             }
             previousGain = 0
             try check(
@@ -177,13 +204,34 @@ final class TapSession {
 
     func updatePlaybackActivity() throws {
         guard aggregate != 0, let io else { return }
-        let active = processes.contains {
+        let now = ProcessInfo.processInfo.systemUptime
+        let running = processes.contains {
             (try? value($0, kAudioProcessPropertyIsRunningOutput, UInt32(0))) == 1
+        }
+        if running {
+            idleSince = nil
+        } else if idleSince == nil {
+            idleSince = now
+        }
+        let idleFor = idleSince.map { now - $0 } ?? 0
+        let active = running || (playbackActive && idleFor < idleDelay)
+        if playbackActive, !running, active {
+            idleCheck?.cancel()
+            let check = DispatchWorkItem { [weak self] in try? self?.updatePlaybackActivity() }
+            idleCheck = check
+            DispatchQueue.main.asyncAfter(deadline: .now() + (idleDelay - idleFor) + 0.01, execute: check)
         }
         guard active != playbackActive else { return }
         if active {
             previousGain = 0
-            try check(AudioDeviceStart(aggregate, io), localized("Start audio"))
+            let status = AudioDeviceStart(aggregate, io)
+            if status != noErr {
+                // Retrying the same IOProc may never recover, so drop the output side and keep the muted tap.
+                // The owner then rebuilds the output with its retry backoff.
+                pausePlayback()
+                onRouteChange?()
+            }
+            try check(status, localized("Start audio"))
         } else {
             try check(AudioDeviceStop(aggregate, io), localized("Stop audio"))
         }
@@ -232,6 +280,7 @@ final class TapSession {
         let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         let outputs = UnsafeMutableAudioBufferListPointer(output)
         let target = Float(bitPattern: gain.load(ordering: .relaxed))
+        var heardAudio = false
         var channelOffset = 0
         for buffer in outputs {
             guard let data = buffer.mData else { continue }
@@ -241,9 +290,8 @@ final class TapSession {
             let frames = Int(buffer.mDataByteSize) / (4 * channels)
             let destination = data.assumingMemoryBound(to: Float.self)
             for channel in 0..<channels {
-                // ponytail: first stereo pair only; add a channel matrix for surround routing.
+                // The tap has the output stream's channel layout, so channels map one to one.
                 let sourceChannel = channelOffset + channel
-                guard sourceChannel < 2 else { continue }
                 var remaining = inputChannelsToSkip + sourceChannel
                 for source in inputs {
                     let sourceChannels = Int(source.mNumberChannels)
@@ -258,7 +306,10 @@ final class TapSession {
                             let ramp =
                                 previousGain + (target - previousGain) * Float(frame + 1) / Float(max(1, available))
                             let sample = samples[frame * sourceChannels + remaining]
-                            destination[frame * channels + channel] = min(1, max(-1, sample * ramp))
+                            heardAudio = heardAudio || sample != 0
+                            // Clamping NaN would yield -1, a full-scale pop, so non-finite samples become silence.
+                            let scaled = sample * ramp
+                            destination[frame * channels + channel] = scaled.isFinite ? min(1, max(-1, scaled)) : 0
                         }
 
                     }
@@ -268,20 +319,24 @@ final class TapSession {
             channelOffset += channels
         }
         previousGain = target
+        if heardAudio { receivedAudio.store(true, ordering: .relaxed) }
     }
 
     func stop() {
+        listeners.removeAll()
         pausePlayback()
         if tap != 0 {
             AudioHardwareDestroyProcessTap(tap)
             tap = 0
         }
         processes.removeAll()
+        output = 0
     }
 
     deinit { stop() }
 
-    // Live regression check uses a separate, silent source so its output cannot include this IOProc.
+    // Live regression check uses a separate, near-silent source so its output cannot include this IOProc.
+    // The tap mutes the source and the session plays it back at gain 0, so the check stays inaudible.
     static func checkPlaybackActivity(source: String) throws {
         let child = Process()
         let commands = Pipe()
@@ -300,25 +355,27 @@ final class TapSession {
             .first { (try? value($0, kAudioProcessPropertyPID, pid_t(0))) == child.processIdentifier }!
         let output = try value(
             AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))
+        func rate(_ device: AudioObjectID) throws -> Double {
+            try value(device, kAudioDevicePropertyNominalSampleRate, Float64(0))
+        }
+        let rates = Dictionary(uniqueKeysWithValues: try audioOutputs().map { ($0.id, try rate($0.id)) })
+        var reconfigurations = 0
+        let rateWatch = PropertyListener(output, kAudioDevicePropertyNominalSampleRate) { reconfigurations += 1 }
         let session = TapSession()
         session.setGain(0)
-        defer {
-            session.stop()
-            if let rate = session.originalOutputRate { try? setSampleRate(output, rate) }
-        }
+        defer { session.stop() }
         try session.start(processes: [process], output: output)
+        precondition(abs(session.sampleRate - rates[output]!) < 1, "The tap must use the output's own sample rate")
         precondition(!session.playbackActive, "Idle source must not start output IO")
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
-            do { try session.updatePlaybackActivity() } catch {
-                fputs("Playback check update failed: \(error.localizedDescription)\n", stderr)
-            }
-        }
-        defer { timer.invalidate() }
+        // No polling timer: HAL notifications start playback and the idle check stops it.
+        var latencies: [Int] = []
         for active in [true, false, true, false] {
+            session.receivedAudio.store(false, ordering: .relaxed)
+            let sent = Date()
             commands.fileHandleForWriting.write(Data((active ? "start\n" : "stop\n").utf8))
-            let deadline = Date().addingTimeInterval(3)
+            let deadline = sent.addingTimeInterval(3)
             while session.playbackActive != active && Date() < deadline {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
             }
             if session.playbackActive != active {
                 let running = try? value(process, kAudioProcessPropertyIsRunningOutput, UInt32(0))
@@ -327,8 +384,108 @@ final class TapSession {
                         "Playback check: expected \(active), IO active \(session.playbackActive), source running \(String(describing: running)), child alive \(child.isRunning)"
                 )
             }
+            guard active else { continue }
+            latencies.append(Int(Date().timeIntervalSince(sent) * 1000))
+            while !session.receivedAudio.load(ordering: .relaxed) && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            }
+            guard session.receivedAudio.load(ordering: .relaxed) else {
+                throw AudioFailure(message: "Playback check: the device tap delivered no audio")
+            }
         }
-        print("PASS: idle output suspension, 250ms playback monitoring, two start/stop cycles, silent gain")
+        func wait(_ what: String, until condition: () -> Bool) throws {
+            let deadline = Date().addingTimeInterval(3)
+            while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+            guard condition() else {
+                throw AudioFailure(message: "Playback check: no \(what) within 3 s, child alive \(child.isRunning)")
+            }
+        }
+        func step(_ name: String, _ body: () throws -> Void) throws {
+            do { try body() } catch {
+                throw AudioFailure(message: "Playback check, \(name): \(error.localizedDescription)")
+            }
+        }
+        // Route change: the source moves to another output while playing, as when an app picks its own device.
+        // The session reports it, and a tap on the new output receives the audio the old one no longer gets.
+        func transport(_ device: AudioObjectID) -> UInt32 {
+            (try? value(device, kAudioDevicePropertyTransportType, UInt32(0))) ?? 0
+        }
+        let others = rates.keys.sorted().filter { $0 != output && transport($0) != kAudioDeviceTransportTypeAggregate }
+        let physical = others.filter { transport($0) != kAudioDeviceTransportTypeVirtual }
+        // Physical outputs with another sample rate come first and virtual ones last.
+        let candidates =
+            physical.filter { abs(rates[$0]! - rates[output]!) >= 1 }
+            + physical.filter { abs(rates[$0]! - rates[output]!) < 1 } + others.filter { !physical.contains($0) }
+        var moves = "skipped: no other output could play"
+        var routeChanges = 0
+        session.onRouteChange = { routeChanges += 1 }
+        commands.fileHandleForWriting.write(Data("start\n".utf8))
+        try wait("playback start") { session.playbackActive }
+        for other in candidates {
+            routeChanges = 0
+            commands.fileHandleForWriting.write(Data("device \(other)\n".utf8))
+            // An output that cannot play, such as a sleeping display, sends the source back; try the next one.
+            guard String(data: ready.fileHandleForReading.availableData, encoding: .utf8)?.contains("MOVED") == true
+            else { continue }
+            try wait("route-change notification") { routeChanges > 0 }
+            let moved = TapSession()
+            moved.setGain(0)
+            defer { moved.stop() }
+            try step("tap on device \(other)") { try moved.start(processes: [process], output: other) }
+            precondition(abs(moved.sampleRate - rates[other]!) < 1, "The tap must use each output's own sample rate")
+            try wait("audio on the new output") { moved.receivedAudio.load(ordering: .relaxed) }
+            session.receivedAudio.store(false, ordering: .relaxed)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            precondition(
+                !session.receivedAudio.load(ordering: .relaxed), "The previous output must stop receiving audio")
+            moves = "\(Int(rates[output]!)) Hz → \(Int(rates[other]!)) Hz"
+            break
+        }
+        commands.fileHandleForWriting.write(Data("stop\n".utf8))
+        // System sounds: a near-silent effect played by systemsoundserverd reaches a tap on the effects output.
+        let effects = try value(
+            AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultSystemOutputDevice, AudioObjectID(0))
+        let sound = FileManager.default.temporaryDirectory.appendingPathComponent("AudioMixer-\(UUID().uuidString).caf")
+        defer { try? FileManager.default.removeItem(at: sound) }
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+        let tone = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 24000)!
+        tone.frameLength = 24000
+        for channel in 0..<2 {
+            for frame in 0..<24000 {
+                tone.floatChannelData![channel][frame] = 0.0001 * sin(2 * .pi * Float(frame) / 480)
+            }
+        }
+        var settings = format.settings
+        settings[AVLinearPCMIsNonInterleaved] = false  // Files are interleaved; this avoids a console warning.
+        try AVAudioFile(forWriting: sound, settings: settings).write(from: tone)
+        var soundID: SystemSoundID = 0
+        try check(AudioServicesCreateSystemSoundID(sound as CFURL, &soundID), "Create system sound")
+        defer { AudioServicesDisposeSystemSoundID(soundID) }
+        AudioServicesPlaySystemSound(soundID)  // Also starts the daemon if macOS stopped it.
+        var effectsProcesses: [AudioObjectID] = []
+        try wait("systemsoundserverd process") {
+            effectsProcesses = (try? audioApps())?.first { $0.appKey == systemSoundsAppKey }?.processes ?? []
+            return !effectsProcesses.isEmpty
+        }
+        let effectsSession = TapSession()
+        effectsSession.setGain(0)
+        defer { effectsSession.stop() }
+        try step("system sound tap on device \(effects)") {
+            try effectsSession.start(processes: effectsProcesses, output: effects)
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.7))
+        effectsSession.receivedAudio.store(false, ordering: .relaxed)
+        AudioServicesPlaySystemSound(soundID)
+        try wait("system sound audio") { effectsSession.receivedAudio.load(ordering: .relaxed) }
+        for (device, before) in rates {
+            let after = try rate(device)
+            precondition(abs(after - before) < 1, "Output sample rates must not change")
+        }
+        // A rate notification here would make the app rebuild its own sessions in a loop.
+        precondition(rateWatch != nil && reconfigurations == 0, "Starting playback must not reconfigure the output")
+        print(
+            "PASS: device tap at the output's own rate, no sample-rate changes, tap audio, HAL-driven start (\(latencies) ms), idle stop, two cycles, route change (\(moves)), system sound tap"
+        )
     }
 
     static func selfCheck() {
@@ -342,32 +499,28 @@ final class TapSession {
             outerApplicationURL(URL(fileURLWithPath: "/Applications/Vesktop.app/Contents/MacOS/vesktop"))?
                 .path == "/Applications/Vesktop.app")
         precondition(outerApplicationURL(URL(fileURLWithPath: "/usr/bin/afplay")) == nil)
-        precondition(
-            rateIsSupported(48000, ranges: [AudioValueRange(mMinimum: 44100, mMaximum: 96000)]))
-        precondition(
-            !rateIsSupported(48000, ranges: [AudioValueRange(mMinimum: 96000, mMaximum: 96000)]))
-        precondition(!rateIsSupported(.nan, ranges: [AudioValueRange(mMinimum: 0, mMaximum: 96000)]))
         let session = TapSession()
         session.gain.store(Float(0.5).bitPattern, ordering: .relaxed)
         var source: [Float] = [1, -1, 0.5, -0.5]
         var destination = [Float](repeating: 99, count: 4)
-        func render() {
+        func render(channels: UInt32 = 2) {
             source.withUnsafeMutableBytes { src in
                 destination.withUnsafeMutableBytes { dst in
                     var input = AudioBufferList(
                         mNumberBuffers: 1,
                         mBuffers: AudioBuffer(
-                            mNumberChannels: 2, mDataByteSize: UInt32(src.count), mData: src.baseAddress))
+                            mNumberChannels: channels, mDataByteSize: UInt32(src.count), mData: src.baseAddress))
                     var output = AudioBufferList(
                         mNumberBuffers: 1,
                         mBuffers: AudioBuffer(
-                            mNumberChannels: 2, mDataByteSize: UInt32(dst.count), mData: dst.baseAddress))
+                            mNumberChannels: channels, mDataByteSize: UInt32(dst.count), mData: dst.baseAddress))
                     session.render(input: &input, output: &output)
                 }
             }
         }
         render()
         precondition(destination == [0.5, -0.5, 0.25, -0.25], "Stereo mapping failed")
+        precondition(session.receivedAudio.load(ordering: .relaxed), "Tap audio must be detected")
         session.setGain(0)
         render()
         precondition(destination == [0.25, -0.25, 0, 0], "Gain ramp failed")
@@ -378,8 +531,15 @@ final class TapSession {
         precondition(destination == [1, -1, 1, -1], "Startup ramp / 200% boost failed")
         render()
         precondition(destination == [1, -1, 1, -1], "Boost clipping guard failed")
+        session.setGain(1)
+        source = [0.1, 0.2, 0.3, 0.4]
+        render(channels: 4)
+        precondition(destination == [0.1, 0.2, 0.3, 0.4], "Multichannel outputs must keep every tap channel")
+        source = [.nan, .infinity, -.infinity, 0.5]
+        render()
+        precondition(destination == [0, 0, 0, 0.5], "Non-finite samples must be silent")
         print(
-            "PASS: stereo PCM, gain ramp, mute, sample-rate support, parent app resolution, startup ramp, boost"
+            "PASS: stereo and multichannel PCM, non-finite samples, gain ramp, mute, parent app resolution, startup ramp, boost"
         )
     }
 }
