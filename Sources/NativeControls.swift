@@ -6,8 +6,8 @@ import SwiftUI
     alert.messageText = localized("Allow volume above 100%?")
     alert.informativeText = localized(
         "%@ will play at %ld%%. Above 100%%, audio may distort or be uncomfortably loud.",
-        name, Int(volume * 100))
-    alert.addButton(withTitle: localized("Increase to %ld%%", Int(volume * 100)))
+        name, percent(volume))
+    alert.addButton(withTitle: localized("Increase to %ld%%", percent(volume)))
     alert.addButton(withTitle: localized("Cancel"))
     return alert
 }
@@ -36,7 +36,9 @@ final class TrackingVolumeSlider: NSSlider {
         isTrackingVolume = true
         super.mouseDown(with: event)
         isTrackingVolume = false
-        if let action { sendAction(action, to: target) }
+        // Paused adjustments disable the slider, so a click must not resend its value.
+        guard isEnabled, let action else { return }
+        sendAction(action, to: target)
     }
 }
 
@@ -72,7 +74,7 @@ struct NativeVolumeSlider: NSViewRepresentable {
         slider.controlSize = .small
         slider.numberOfTickMarks = 0
         slider.setAccessibilityLabel(label)
-        slider.toolTip = "\(Int(volume * 100))%"
+        slider.toolTip = "\(percent(volume))%"
         return slider
     }
 
@@ -84,7 +86,7 @@ struct NativeVolumeSlider: NSViewRepresentable {
             slider.doubleValue = volume
         }
         slider.setAccessibilityLabel(label)
-        slider.toolTip = "\(Int(slider.doubleValue * 100))%"
+        slider.toolTip = "\(percent(slider.doubleValue))%"
     }
 
     @MainActor static func selfCheck() {

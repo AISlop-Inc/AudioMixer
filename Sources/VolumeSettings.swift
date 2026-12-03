@@ -15,10 +15,26 @@ struct VolumeSettings {
         self.defaults = defaults
         maximumBoostPercent = min(
             1000, max(100, defaults.object(forKey: "maximumBoostPercent") as? Int ?? 200))
-        muted = Set(defaults.stringArray(forKey: "mutedApps") ?? [])
+        // Drops PID keys saved by earlier versions.
+        muted = Set((defaults.stringArray(forKey: "mutedApps") ?? []).filter { !Self.isTransient($0) })
         let saved = defaults.dictionary(forKey: "appVolumes") as? [String: Double] ?? [:]
         let limit = Double(maximumBoostPercent) / 100
-        volumes = saved.filter { $0.value.isFinite }.mapValues { min(limit, max(0, $0)) }
+        volumes = saved.filter { $0.value.isFinite && !Self.isTransient($0.key) }
+            .mapValues { min(limit, max(0, $0)) }
+        // A saved Boost was approved before it was saved, so a relaunch must not ask again mid-drag.
+        boostAcknowledged = Set(volumes.filter { $0.value > 1 }.keys)
+    }
+
+    // applicationIdentity keys processes without a bundle ID as "pid-<PID>", and a later process can reuse
+    // the PID, so these settings live only in memory.
+    private static func isTransient(_ key: String) -> Bool { key.hasPrefix("pid-") }
+
+    private func saveVolumes() {
+        defaults.set(volumes.filter { !Self.isTransient($0.key) }, forKey: "appVolumes")
+    }
+
+    private func saveMuted() {
+        defaults.set(Array(muted.filter { !Self.isTransient($0) }), forKey: "mutedApps")
     }
 
     func volume(for key: String) -> Double { volumes[key] ?? 1 }
@@ -45,7 +61,7 @@ struct VolumeSettings {
             return false
         }
         volumes[key] = clamped
-        defaults.set(volumes, forKey: "appVolumes")
+        saveVolumes()
         return true
     }
 
@@ -59,7 +75,7 @@ struct VolumeSettings {
 
     mutating func setMuted(_ isMuted: Bool, for key: String) {
         if isMuted { muted.insert(key) } else { muted.remove(key) }
-        defaults.set(Array(muted), forKey: "mutedApps")
+        saveMuted()
     }
 
     mutating func setBoostLimit(_ percent: Int) {
@@ -67,13 +83,16 @@ struct VolumeSettings {
         let limit = maximumGain
         volumes = volumes.mapValues { min($0, limit) }
         defaults.set(maximumBoostPercent, forKey: "maximumBoostPercent")
-        defaults.set(volumes, forKey: "appVolumes")
+        saveVolumes()
         if let request = pendingBoost {
             pendingBoost = limit <= 1 ? nil : (request.appKey, request.name, min(request.volume, limit))
         }
         if limit <= 1 { boostAcknowledged.removeAll() }
     }
 }
+
+// Rounds because truncation shows 0.29 as 28% (0.29 * 100 == 28.999999999999996).
+func percent(_ volume: Double) -> Int { Int((volume * 100).rounded()) }
 
 func batchVolumeChanges(
     appKeys: [String], selected: Set<String>, current: [String: Double], percent: Int, lowerOnly: Bool
@@ -117,15 +136,37 @@ func checkVolumeSettings() {
     precondition(levels.volume(for: "app") == 1.1)
     levels.setBoostLimit(300)
     precondition(levels.volume(for: "app") == 1.1, "Raising the limit must not raise the volume")
-    let restored = VolumeSettings(defaults: defaults)
+    var restored = VolumeSettings(defaults: defaults)
     precondition(
         restored.volume(for: "app") == 1.1 && restored.muted.contains("app")
             && restored.maximumBoostPercent == 300)
+    precondition(
+        restored.setVolume(1.4, for: "app", name: "App") && restored.pendingBoost == nil,
+        "A saved Boost must stay approved after a relaunch")
+    precondition(
+        !restored.setVolume(1.4, for: "unity", name: "Unity"),
+        "A relaunch must not approve Boost for apps saved at or below 100%")
     precondition(!levels.setVolume(.nan, for: "app", name: "App"))
     precondition(!levels.setVolume(.infinity, for: "app", name: "App"))
     precondition(!levels.setVolume(2, for: "other", name: "Other"))
     levels.setBoostLimit(100)
     precondition(levels.pendingBoost == nil && levels.volume(for: "app") == 1)
+    precondition(levels.setVolume(0.3, for: "pid-123", name: "Helper"))
+    levels.setMuted(true, for: "pid-123")
+    precondition(levels.volume(for: "pid-123") == 0.3 && levels.muted.contains("pid-123"))
+    let reloaded = VolumeSettings(defaults: defaults)
+    precondition(
+        reloaded.volumes["pid-123"] == nil && !reloaded.muted.contains("pid-123")
+            && reloaded.muted.contains("app"),
+        "PID keys must not be saved because a later process can reuse the PID")
+    defaults.set(["pid-7": 0.5, "kept": 0.5], forKey: "appVolumes")
+    defaults.set(["pid-7", "kept"], forKey: "mutedApps")
+    let cleaned = VolumeSettings(defaults: defaults)
+    precondition(
+        cleaned.volumes == ["kept": 0.5] && cleaned.muted == ["kept"], "Saved PID keys must be ignored")
+    for value in 0...1000 {
+        precondition(percent(Double(value) / 100) == value, "\(value)% must not be truncated for display")
+    }
 
     let current = ["keep": 1.5, "loud": 3.0, "quiet": 0.1]
     precondition(
@@ -141,5 +182,7 @@ func checkVolumeSettings() {
             appKeys: ["keep"], selected: [], current: current, percent: 0, lowerOnly: false
         )
         .isEmpty)
-    print("PASS: Boost approval, limits, mute, persistence, invalid input, batch selection")
+    print(
+        "PASS: Boost approval, limits, mute, persistence, Boost after relaunch, PID keys not saved, "
+            + "percent rounding, invalid input, batch selection")
 }
